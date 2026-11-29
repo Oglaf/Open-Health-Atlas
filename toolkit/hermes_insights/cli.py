@@ -110,6 +110,9 @@ def build_parser(handlers, *, json_errors, output, meal_types, restock_actions, 
     s = add("today"); s.add_argument("--date")
     s = add("muscle-volume"); s.add_argument("--source", choices=["planned","logged"], default=None); s.add_argument("--days", type=int, default=7); s.add_argument("--by", choices=["group"])
     s = add("last-session"); s.add_argument("exercise")
+    s = add("workout-hr")
+    s.add_argument("--date")
+    s.add_argument("--days", type=int)
     s = add("log-set"); s.add_argument("exercise")
     s.add_argument("--weight", type=float); s.add_argument("--reps", type=int)
     s.add_argument("--rpe", type=float); s.add_argument("--set-index", dest="set_index", type=int)
@@ -553,6 +556,9 @@ def run(context, *, argv, output, parse_number,
     def last_session(arguments):
         output(training.last_session(context, arguments))
 
+    def workout_hr(arguments):
+        output(training.workout_hr(context, arguments))
+
     def routine_set(arguments):
         output(training.routine_set(context, arguments, parse_number=parse_number))
 
@@ -860,6 +866,7 @@ def run(context, *, argv, output, parse_number,
         "log-set": log_set,
         "today": today_session,
         "last-session": last_session,
+        "workout-hr": workout_hr,
         "routine-set": routine_set,
         "routine-remove": routine_remove,
         "routine-undo": routine_undo,

@@ -555,6 +555,78 @@ def test_distance_real_api_shape_civil_dict_is_hashable_and_deduped():
     assert days["2026-11-27"]["metrics"]["distance_km"] == 0.02
 
 
+
+def test_heart_rate_payload_keys_match_importer_contract():
+    """The day payload must carry only importer-accepted metric keys."""
+    m = _load()
+    days, warns = m.transform({"heart-rate": [hr_dp("95"), hr_dp("120"), hr_dp("80")]})
+    assert warns == []
+    # real assertion — the importer clamps exactly these keys without rejection
+    metrics = m.build_payload(days)["days"][0]["metrics"]
+    assert set(metrics) == {"hr_avg", "hr_min", "hr_max"}
+    pl = m.build_payload(days)
+    assert all(set(day) <= {"date", "metrics"} for day in pl["days"])
+
+
+def test_distance_real_api_shape_civil_dict_is_hashable_and_deduped():
+    """The live API returns civilStartTime/civilEndTime as nested dicts — the
+    dedupe key must stay hashable (found by the 2026-11-29 backfill)."""
+    m = _load()
+    real = {"dataSource": {"platform": "FITBIT", "device": {"displayName": "Versa 4"}},
+            "distance": {"millimeters": "19600",
+                         "interval": {"startTime": "2026-11-27T23:38:00Z",
+                                      "endTime": "2026-11-27T23:39:00Z",
+                                      "civilStartTime": {"date": {"year": 2026, "month": 11, "day": 27},
+                                                         "time": {"hours": 20, "minutes": 38}},
+                                      "civilEndTime": {"date": {"year": 2026, "month": 11, "day": 27},
+                                                       "time": {"hours": 20, "minutes": 39}}}}}
+    days, warns = m.transform({"distance": [real, dict(real)]})
+    assert warns == []
+    assert days["2026-11-27"]["metrics"]["distance_km"] == 0.02
+
+
+def hr_dp(bpm="95", physical="2026-11-29T18:14:28Z", offset="-10800s", civil=None):
+    return {"dataSource": {"platform": "FITBIT", "recordingMethod": "PASSIVELY_MEASURED",
+                           "device": {"displayName": "Versa 4"}},
+            "heartRate": {"sampleTime": {"physicalTime": physical, "utcOffset": offset,
+                                         "civilTime": civil if civil is not None else
+                                         {"date": {"year": 2026, "month": 11, "day": 29},
+                                          "time": {"hours": 15, "minutes": 14, "seconds": 28}}},
+                          "beatsPerMinute": bpm}}
+
+
+def test_heart_rate_daily_aggregate_uses_provider_civil_clock():
+    m = _load()
+    civil = {"date": {"year": 2026, "month": 11, "day": 27},
+             "time": {"hours": 20, "minutes": 30}}
+    pts = [hr_dp("95", civil=civil), hr_dp("120", civil=civil), hr_dp("80", civil=civil),
+           hr_dp("95", civil=civil)]   # replica — deduped, not double-counted
+    days, warns = m.transform({"heart-rate": pts})
+    assert warns == []
+    met = days["2026-11-27"]["metrics"]
+    assert met["hr_min"] == 80.0 and met["hr_max"] == 120.0
+    assert met["hr_avg"] == round((95 + 120 + 80) / 3, 1)
+
+
+def test_heart_rate_utc_fallback_prefers_civil_not_instant_date():
+    """23:38 UTC = next civil day in Paris (conftest TZ) — the civil dict must
+    win so late-evening samples land on the provider's calendar day."""
+    m = _load()
+    civil = {"date": {"year": 2026, "month": 11, "day": 27},
+             "time": {"hours": 20, "minutes": 38}}
+    days, warns = m.transform({"heart-rate": [
+        hr_dp("95", physical="2026-11-27T23:38:00Z", civil=civil)]})
+    assert warns == [] and "2026-11-27" in days
+
+
+def test_heart_rate_implausible_and_bad_shapes_warn_never_zero():
+    m = _load()
+    days, warns = m.transform({"heart-rate": [hr_dp("15"), hr_dp("400"),
+                                              {"heartRate": "junk"}, {"junk": 1}]})
+    assert days == {} and len(warns) == 4
+
+
+
 def test_distance_daily_km_one_source_not_workout_sum():
     m, notes = _load(), []
     one = distance_dp("2026-08-01T23:30:00", "1200000")

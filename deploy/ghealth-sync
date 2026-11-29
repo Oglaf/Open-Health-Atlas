@@ -112,7 +112,10 @@ INTERVAL_TYPES = {   # summed per local date within ONE source (see below)
 # Passive distance is a daily metric, NOT the sum of workout distances.
 INTERVAL_TYPES["distance"] = ("distance", ["millimeters"], "distance_km")
 SESSION_TYPES = {"exercise"}
-ALL_TYPES = ["sleep", *DAILY_TYPES, *INTERVAL_TYPES, *sorted(SESSION_TYPES), "weight"]
+# Point samples (heart rate): summed/aggregated per local civil day, NOT summed.
+SAMPLE_TYPES = {"heart-rate"}
+ALL_TYPES = ["sleep", *DAILY_TYPES, *INTERVAL_TYPES, *sorted(SESSION_TYPES),
+             *sorted(SAMPLE_TYPES), "weight"]
 # Worn-on-body form factors (DataSource.Device.formFactor). On any day where
 # one of these reported steps/active energy, only wearable data is used;
 # otherwise the other devices are used. Either way exactly one source is
@@ -428,6 +431,9 @@ def transform(by_type, notes=None):
     days, warns = {}, []
     interval = {}   # (type, date) → {source key: {wearable, label, total}}
     sessions, distance_seen = {}, set()
+    hr_seen = set()   # sample dedupe per provider observation
+    hr = {}           # date → {source key: {wearable, label, total=count,
+                      #   sum_bpm, min_bpm, max_bpm}}
 
     def day(d):
         return days.setdefault(d, {})
@@ -519,6 +525,41 @@ def transform(by_type, notes=None):
                 src = interval.setdefault((dt, d), {}).setdefault(
                     key, {"wearable": wearable, "label": label, "total": 0.0})
                 src["total"] += v
+            elif dt in SAMPLE_TYPES:
+                # heart-rate: point samples → daily hr_avg/hr_min/hr_max on the
+                # provider's civil wall clock (UTC instants shift late-evening
+                # samples a day, same rule as distance). Implausible values are
+                # skipped with a warning, never clamped into existence.
+                body = dp.get("heartRate") or {}
+                if not isinstance(body, dict):
+                    warns.append(f"{dt}: unrecognized dataPoint shape — skipped")
+                    continue
+                st = body.get("sampleTime") or {}
+                if not isinstance(st, dict):
+                    warns.append(f"{dt}: unrecognized dataPoint shape — skipped")
+                    continue
+                t = _civil(st.get("civilTime"))
+                if t is None:
+                    t = _ts_local(st.get("physicalTime"), st.get("utcOffset"))
+                    if t is not None and not st.get("utcOffset"):
+                        t = t.astimezone(CANON_TZ)
+                bpm = _num(body.get("beatsPerMinute"))
+                if t is None or bpm is None or not 20 <= bpm <= 250:
+                    warns.append(f"{dt}: unrecognized dataPoint shape "
+                                 f"({sorted(dp.keys())})")
+                    continue
+                sample = (t.isoformat(), st.get("physicalTime"), bpm)
+                if sample in hr_seen:
+                    continue
+                hr_seen.add(sample)
+                wearable, key, label = _source(dp)
+                src = hr.setdefault(t.date().isoformat(), {}).setdefault(
+                    key, {"wearable": wearable, "label": label, "total": 0,
+                          "sum_bpm": 0.0, "min_bpm": None, "max_bpm": None})
+                src["total"] += 1
+                src["sum_bpm"] += bpm
+                src["min_bpm"] = bpm if src["min_bpm"] is None else min(src["min_bpm"], bpm)
+                src["max_bpm"] = bpm if src["max_bpm"] is None else max(src["max_bpm"], bpm)
             elif dt == "weight":
                 body = dp.get("weight") or {}
                 # API v4 weight is a point-in-time sample
@@ -552,6 +593,16 @@ def transform(by_type, notes=None):
         if rest and notes is not None:   # labels only — no health values
             left_out = ", ".join(sorted(s["label"] for s in rest))
             notes.append(f"{dt} {d}: used {chosen['label']}; "
+                         f"left out {left_out}")
+    for d, by_source in sorted(hr.items()):
+        chosen, rest = _pick_source(by_source)
+        count = chosen["total"]
+        metrics(d)["hr_avg"] = round(chosen["sum_bpm"] / count, 1)
+        metrics(d)["hr_min"] = chosen["min_bpm"]
+        metrics(d)["hr_max"] = chosen["max_bpm"]
+        if rest and notes is not None:
+            left_out = ", ".join(sorted(s["label"] for s in rest))
+            notes.append(f"heart-rate {d}: used {chosen['label']}; "
                          f"left out {left_out}")
     for d in days.values():
         d.pop("_weight_at", None)
@@ -667,10 +718,11 @@ def fetch_type(token, dt, start_local, end_local=None):
     if dt in DAILY_TYPES:
         flt = (f'{snake}.date >= "{start_local.date().isoformat()}"'
                f' AND {snake}.date < "{end_local.date().isoformat()}"')
-    elif dt in ("weight", "distance"):
+    elif dt in ("weight", "distance", "heart-rate"):
         su = start_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         eu = end_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        member = "sample_time.physical_time" if dt == "weight" else "interval.start_time"
+        member = ("sample_time.physical_time" if dt != "distance"
+                  else "interval.start_time")
         flt = (f'{snake}.{member} >= "{su}"'
                f' AND {snake}.{member} < "{eu}"')
     else:
@@ -720,8 +772,8 @@ def main(state=None):
     for dt in ALL_TYPES:
         state["stage"] = f"fetch_{dt}"
         try:
-            if backfill or dt == "distance":
-                # Minute-resolution distance and historic windows must not hit
+            if backfill or dt in ("distance", "heart-rate"):
+                # Minute-resolution samples and historic windows must not hit
                 # MAX_PAGES and silently overwrite complete days with partial sums.
                 # Fail the entire type if any daily chunk fails.
                 points, cursor = [], start_local

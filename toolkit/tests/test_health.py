@@ -228,6 +228,41 @@ def run_bytes(db, *args, stdin_bytes, expect_ok=True):
     return r
 
 
+def test_workout_hr_joins_hevy_and_watch_by_day(db):
+    """Per-calendar-day attribution: Hevy sets + watch sessions on the same
+    day join; a day with only watch sessions is still listed (unlogged
+    training evidence); avg HR stays NULL when the wearable missed it."""
+    con = sqlite3.connect(db)
+    with con:
+        con.executemany("INSERT INTO hevy_sets(date, workout_title, exercise_title, "
+                        "set_index, set_type, weight_kg, reps, source) "
+                        "VALUES(?,?,?,?,?,?,?, 'hevy')",
+            [("2026-11-27", "Sexta – Upper Pull + HIIT (v2)", "Lat Pulldown (Machine)", 1, "normal", 45, 10),
+             ("2026-11-27", "Sexta – Upper Pull + HIIT (v2)", "Triceps Pushdown (Cable)", 1, "normal", 25, 12)])
+        con.executemany("INSERT INTO workouts(date, type, minutes, kcal, km, avg_hr_bpm, source) "
+                        "VALUES(?,?,?,?,?,?,?)",
+            [("2026-11-27", "STRENGTH_TRAINING", 54, 103, None, 96.0, "fitbit-versa4"),
+             ("2026-11-27", "BIKING", 18, 135, 0.108, 120.0, "fitbit-versa4"),
+             ("2026-11-26", "WALKING", 12, 98, 0.556, None, "health-connect")])
+    con.close()
+    out = jout(run(db, "workout-hr", "--date", "2026-11-27"))
+    assert out["ok"] is True and len(out["days"]) == 1
+    day = out["days"][0]
+    assert day["date"] == "2026-11-27" and day["hevy_logged"] == 2
+    assert day["hevy_workouts"][0]["workout_title"] == "Sexta – Upper Pull + HIIT (v2)"
+    assert len(day["watch_sessions"]) == 2
+    assert {s["type"] for s in day["watch_sessions"]} == {"STRENGTH_TRAINING", "BIKING"}
+    assert next(s for s in day["watch_sessions"] if s["type"] == "BIKING")["avg_hr_bpm"] == 120.0
+
+    week = jout(run(db, "workout-hr", "--days", "7"))
+    assert [d["date"] for d in week["days"]][-1] == "2026-11-27"
+    walking = next(d for d in week["days"] if d["date"] == "2026-11-26")
+    assert walking["hevy_logged"] == 0 and walking["watch_sessions"][0]["avg_hr_bpm"] is None
+
+    both = run(db, "workout-hr", "--date", "2026-11-27", "--days", "7", expect_ok=False)
+    assert both.returncode != 0
+
+
 HEVY_UPLOAD_CSV = (
     "title,start_time,end_time,exercise_title,set_index,set_type,weight_kg,reps\n"
     "fullbody Mandag,2026-07-01 10:00:00,2026-07-01 11:00:00,Front Squat,1,normal,60,8\n"

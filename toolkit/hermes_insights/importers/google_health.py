@@ -10,6 +10,9 @@ from .common import stdin_text, valid_date
 GH_METRIC_CLAMPS = {
     "resting_hr": (20, 250),          # bpm
     "hrv_ms": (1, 300),               # ms
+    "hr_avg": (20, 250),              # bpm, daily intraday aggregate (collector)
+    "hr_min": (20, 250),              # bpm
+    "hr_max": (20, 250),              # bpm
     "steps": (0, 200_000),
     "distance_km": (0, 1000),
     "active_energy_kcal": (0, 10_000),

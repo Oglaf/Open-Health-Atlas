@@ -404,6 +404,35 @@ def test_import_refuses_pre009_workouts_shape_without_ddl(tmp_path):
     assert "avg_hr_bpm" not in cols
 
 
+def test_collector_heart_rate_imports_daily_hr_stats(db):
+    """End-to-end: collector transform → importer → daily_metrics hr columns."""
+    import runpy
+    collector = runpy.run_path(str(REPO / "deploy" / "ghealth-sync"))
+    civil = {"date": {"year": 2026, "month": 11, "day": 27},
+             "time": {"hours": 20, "minutes": 30}}
+    days, warns = collector["transform"]({"heart-rate": [
+        {"dataSource": {"platform": "FITBIT", "device": {"displayName": "Versa 4"}},
+         "heartRate": {"sampleTime": {"physicalTime": "2026-11-27T23:35:00Z",
+                                      "utcOffset": "-10800s", "civilTime": civil},
+                       "beatsPerMinute": "95"}},
+        {"dataSource": {"platform": "FITBIT", "device": {"displayName": "Versa 4"}},
+         "heartRate": {"sampleTime": {"physicalTime": "2026-11-27T23:36:00Z",
+                                      "utcOffset": "-10800s", "civilTime": civil},
+                       "beatsPerMinute": "120"}},
+        {"dataSource": {"platform": "FITBIT", "device": {"displayName": "Versa 4"}},
+         "heartRate": {"sampleTime": {"physicalTime": "2026-11-27T23:37:00Z",
+                                      "utcOffset": "-10800s", "civilTime": civil},
+                       "beatsPerMinute": "80"}},
+    ]})
+    assert warns == []
+    r = jout(imp(db, collector["build_payload"](days)))
+    assert r["daily_metrics_upserts"] == 1
+    dm = rows(db, "SELECT * FROM daily_metrics WHERE date='2026-11-27'")[0]
+    assert dm["hr_min"] == 80.0 and dm["hr_max"] == 120.0
+    assert dm["hr_avg"] == round((95 + 120 + 80) / 3, 1)
+    assert dm["resting_hr"] is None  # untouched column stays NULL
+
+
 def test_workout_avg_hr_rerun_idempotent_and_distinct(db):
     workout = {"type": "BIKING", "minutes": 46, "source": "fitbit-versa4",
                "avg_hr_bpm": "120"}

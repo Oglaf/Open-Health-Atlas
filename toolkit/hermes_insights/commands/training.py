@@ -1,6 +1,6 @@
 """Training set capture, scheduled session reads and reversible routine edits."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import sys
 
 from .. import migrations, runtime
@@ -80,6 +80,64 @@ def last_session(context, a):
                          (a.exercise, row["d"])).fetchall()
         return {"exercise": a.exercise, "logged": True, "last_date": row["d"],
              "sets": [dict(s) for s in sets]}
+    finally:
+        c.close()
+
+def workout_hr(context, a):
+    """Join Hevy logged workouts with wearable sessions per calendar day.
+
+    Owner decision 2026-11-29: Google sessions are separate source-labeled
+    rows — this read side attributes, it never merges. `workouts` stores only
+    a calendar date (no timestamps), so the join is per-day: every watch
+    session on a day with logged Hevy sets belongs to that training visit.
+    Sessions on days without Hevy logs are listed anyway — they are evidence
+    training happened that the log misses. Deterministic: no guessing which
+    session matches which exercise beyond the day boundary.
+    """
+    c = runtime.connect(context.database)
+    try:
+        migrations.require_table(c, "workouts", ("avg_hr_bpm",))
+        migrations.require_table(c, "hevy_sets", ("source",))
+        if a.days is not None and a.date:
+            sys.exit("use either --date or --days, not both")
+        if a.date:
+            d0 = valid_date(a.date)
+            days_n = 1
+        else:
+            days_n = a.days if a.days is not None else 7
+            if not 1 <= days_n <= 400:
+                sys.exit("--days must be 1-400")
+            d0 = (datetime.strptime(runtime.today(clock=context.clock), "%Y-%m-%d")
+                  - timedelta(days=days_n - 1)).strftime("%Y-%m-%d")
+        hevy_days = {r["date"]: r["n"] for r in c.execute(
+            "SELECT date, COUNT(*) n FROM hevy_sets WHERE date>=? AND date IS NOT NULL "
+            "GROUP BY date", (d0,))}
+        titles = {}
+        for r in c.execute(
+                "SELECT date, workout_title, COUNT(*) n FROM hevy_sets "
+                "WHERE date>=? AND workout_title IS NOT NULL GROUP BY date, workout_title", (d0,)):
+            titles.setdefault(r["date"], []).append(
+                {"workout_title": r["workout_title"], "logged_sets": r["n"]})
+        sessions = {}
+        for r in c.execute(
+                "SELECT date, type, minutes, kcal, km, avg_hr_bpm, source FROM workouts "
+                "WHERE date>=? ORDER BY date, type", (d0,)):
+            sessions.setdefault(r["date"], []).append(dict(r))
+        out_days = []
+        for r in c.execute(
+                "SELECT DISTINCT date FROM (SELECT date FROM hevy_sets WHERE date>=? "
+                "UNION SELECT date FROM workouts WHERE date>=?) ORDER BY date", (d0, d0)):
+            d = r["date"]
+            out_days.append({
+                "date": d,
+                "hevy_logged": hevy_days.get(d, 0),
+                "hevy_workouts": titles.get(d, []),
+                "watch_sessions": sessions.get(d, []),
+            })
+        return {"ok": True, "from": d0, "days": out_days,
+                "note": ("watch sessions are attributed per calendar day (the "
+                         "workouts table stores no timestamps); avg_hr_bpm is "
+                         "NULL when the wearable did not record that session")}
     finally:
         c.close()
 
