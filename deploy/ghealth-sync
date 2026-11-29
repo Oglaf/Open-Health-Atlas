@@ -424,19 +424,90 @@ def collection_window(now, backfill_from=None, backfill_to=None):
     return midnight - timedelta(days=LOOKBACK_DAYS), midnight + timedelta(days=1), False
 
 
-def transform(by_type, notes=None):
+def hr_reduce(points, warns=None):
+    """Pure: heart-rate point samples → {date: {source key: {wearable, label,
+    total=count, sum_bpm, min_bpm, max_bpm}}}, deduped WITHIN the batch.
+
+    One call reduces one bounded fetch window; fetch windows are disjoint,
+    so `merge_hr` across batches is exact. Implausible values warn and are
+    skipped — never clamped into existence. Streamable: the full-window
+    point list is never held, keeping the collector inside its 256 MB cap
+    (a month of ~1s-cadence samples is ~2.7M points)."""
+    warns = warns if warns is not None else []
+    hr = {}
+    seen = set()
+    for dp in points:
+        if not isinstance(dp, dict):
+            warns.append("heart-rate: unrecognized dataPoint shape")
+            continue
+        body = dp.get("heartRate") or {}
+        if not isinstance(body, dict):
+            warns.append("heart-rate: unrecognized dataPoint shape — skipped")
+            continue
+        st = body.get("sampleTime") or {}
+        if not isinstance(st, dict):
+            warns.append("heart-rate: unrecognized dataPoint shape — skipped")
+            continue
+        t = _civil(st.get("civilTime"))
+        if t is None:
+            t = _ts_local(st.get("physicalTime"), st.get("utcOffset"))
+            if t is not None and not st.get("utcOffset"):
+                t = t.astimezone(CANON_TZ)
+        bpm = _num(body.get("beatsPerMinute"))
+        if t is None or bpm is None or not 20 <= bpm <= 250:
+            warns.append(f"heart-rate: unrecognized dataPoint shape "
+                         f"({sorted(dp.keys())})")
+            continue
+        sample = (t.isoformat(), st.get("physicalTime"), bpm)
+        if sample in seen:
+            continue
+        seen.add(sample)
+        wearable, key, label = _source(dp)
+        src = hr.setdefault(t.date().isoformat(), {}).setdefault(
+            key, {"wearable": wearable, "label": label, "total": 0,
+                  "sum_bpm": 0.0, "min_bpm": None, "max_bpm": None})
+        src["total"] += 1
+        src["sum_bpm"] += bpm
+        src["min_bpm"] = bpm if src["min_bpm"] is None else min(src["min_bpm"], bpm)
+        src["max_bpm"] = bpm if src["max_bpm"] is None else max(src["max_bpm"], bpm)
+    return hr
+
+
+def merge_hr(dst, src):
+    """Pure: merge two hr_reduce aggregates (disjoint fetch windows →
+    disjoint sample sets; count and sum are additive, min/max extremal)."""
+    for d, by_source in src.items():
+        day = dst.setdefault(d, {})
+        for key, s in by_source.items():
+            tgt = day.get(key)
+            if tgt is None:
+                day[key] = dict(s)
+                continue
+            tgt["total"] += s["total"]
+            tgt["sum_bpm"] += s["sum_bpm"]
+            tgt["min_bpm"] = (tgt["min_bpm"] if s["min_bpm"] is None
+                              else s["min_bpm"] if tgt["min_bpm"] is None
+                              else min(tgt["min_bpm"], s["min_bpm"]))
+            tgt["max_bpm"] = (tgt["max_bpm"] if s["max_bpm"] is None
+                              else s["max_bpm"] if tgt["max_bpm"] is None
+                              else max(tgt["max_bpm"], s["max_bpm"]))
+    return dst
+
+
+def transform(by_type, notes=None, hr_pre=None):
     """{data-type: [dataPoint, ...]} → ({date: day-dict}, [warnings]).
     Day-dicts are exactly the import-google-health sections; every
     unrecognized shape becomes a warning string, never an exception and
     never a fabricated zero. If `notes` is a list, one line is appended for
     every day where steps/active energy came from more than one source,
-    naming (not quantifying) the source used and the ones left out."""
+    naming (not quantifying) the source used and the ones left out. `hr_pre`
+    accepts pre-reduced heart-rate aggregates (collector path — the raw
+    month-long sample list is never held in memory); when absent, raw
+    heart-rate points in `by_type` are reduced here."""
     days, warns = {}, []
     interval = {}   # (type, date) → {source key: {wearable, label, total}}
     sessions, distance_seen = {}, set()
-    hr_seen = set()   # sample dedupe per provider observation
-    hr = {}           # date → {source key: {wearable, label, total=count,
-                      #   sum_bpm, min_bpm, max_bpm}}
+    hr = merge_hr({}, hr_pre) if hr_pre else {}
 
     def day(d):
         return days.setdefault(d, {})
@@ -445,6 +516,9 @@ def transform(by_type, notes=None):
         return day(d).setdefault("metrics", {})
 
     for dt, points in by_type.items():
+        if dt in SAMPLE_TYPES:
+            hr = merge_hr(hr, hr_reduce(points or [], warns))
+            continue
         for dp in points or []:
             if not isinstance(dp, dict):
                 warns.append(f"{dt}: unrecognized dataPoint shape")
@@ -528,41 +602,6 @@ def transform(by_type, notes=None):
                 src = interval.setdefault((dt, d), {}).setdefault(
                     key, {"wearable": wearable, "label": label, "total": 0.0})
                 src["total"] += v
-            elif dt in SAMPLE_TYPES:
-                # heart-rate: point samples → daily hr_avg/hr_min/hr_max on the
-                # provider's civil wall clock (UTC instants shift late-evening
-                # samples a day, same rule as distance). Implausible values are
-                # skipped with a warning, never clamped into existence.
-                body = dp.get("heartRate") or {}
-                if not isinstance(body, dict):
-                    warns.append(f"{dt}: unrecognized dataPoint shape — skipped")
-                    continue
-                st = body.get("sampleTime") or {}
-                if not isinstance(st, dict):
-                    warns.append(f"{dt}: unrecognized dataPoint shape — skipped")
-                    continue
-                t = _civil(st.get("civilTime"))
-                if t is None:
-                    t = _ts_local(st.get("physicalTime"), st.get("utcOffset"))
-                    if t is not None and not st.get("utcOffset"):
-                        t = t.astimezone(CANON_TZ)
-                bpm = _num(body.get("beatsPerMinute"))
-                if t is None or bpm is None or not 20 <= bpm <= 250:
-                    warns.append(f"{dt}: unrecognized dataPoint shape "
-                                 f"({sorted(dp.keys())})")
-                    continue
-                sample = (t.isoformat(), st.get("physicalTime"), bpm)
-                if sample in hr_seen:
-                    continue
-                hr_seen.add(sample)
-                wearable, key, label = _source(dp)
-                src = hr.setdefault(t.date().isoformat(), {}).setdefault(
-                    key, {"wearable": wearable, "label": label, "total": 0,
-                          "sum_bpm": 0.0, "min_bpm": None, "max_bpm": None})
-                src["total"] += 1
-                src["sum_bpm"] += bpm
-                src["min_bpm"] = bpm if src["min_bpm"] is None else min(src["min_bpm"], bpm)
-                src["max_bpm"] = bpm if src["max_bpm"] is None else max(src["max_bpm"], bpm)
             elif dt == "weight":
                 body = dp.get("weight") or {}
                 # API v4 weight is a point-in-time sample
@@ -772,28 +811,40 @@ def main(state=None):
     state["coverage_from"] = start_local.date().isoformat()
     state["coverage_to"] = (end_local.date() - timedelta(days=1 if backfill else 2)).isoformat()
     by_type, errors = {}, []
+    hr_agg, hr_warns = {}, []
     for dt in ALL_TYPES:
         state["stage"] = f"fetch_{dt}"
         try:
-            if backfill or dt in ("distance", "heart-rate"):
-                # Minute-resolution samples and historic windows must not hit
-                # MAX_PAGES and silently overwrite complete days with partial sums.
-                # Fail the entire type if any daily chunk fails. Heart-rate
-                # samples at ~1s cadence run ~86k points/DAY (observed
-                # 2026-11-29 — a day exceeds any sane pagination cap), so
-                # sample types chunk in 3-hour windows (~11k points, ~110
-                # pages) instead of whole days.
-                points, cursor = [], start_local
-                step = (timedelta(hours=3) if dt in SAMPLE_TYPES
-                        else timedelta(days=1))
+            if dt == "heart-rate":
+                # ~1s cadence runs ~86k points/DAY (observed 2026-11-29 — a
+                # whole window exceeds any sane pagination cap AND the
+                # container's 256 MB limit). Fetch in 3-hour windows and
+                # reduce each to a per-day aggregate immediately; the raw
+                # point list is never held. Any chunk failure fails the
+                # whole type: a partial window must not read as complete.
+                agg = {}
+                cursor = start_local
                 while cursor < end_local:
-                    stop = min(cursor + step, end_local)
+                    stop = min(cursor + timedelta(hours=3), end_local)
+                    chunk = fetch_type(token, dt, cursor, stop)
+                    state["rows_seen"] += len(chunk)
+                    agg = merge_hr(agg, hr_reduce(chunk, hr_warns))
+                    cursor = stop
+                hr_agg = agg
+            elif backfill or dt == "distance":
+                # Minute-resolution samples and historic windows must not hit
+                # MAX_PAGES and silently overwrite complete days with partial
+                # sums; fail the entire type if any daily chunk fails.
+                points, cursor = [], start_local
+                while cursor < end_local:
+                    stop = min(cursor + timedelta(days=1), end_local)
                     points.extend(fetch_type(token, dt, cursor, stop))
                     cursor = stop
                 by_type[dt] = points
+                state["rows_seen"] += len(points)
             else:
                 by_type[dt] = fetch_type(token, dt, start_local)
-            state["rows_seen"] += len(by_type[dt])
+                state["rows_seen"] += len(by_type[dt])
         except Exception as exc:  # noqa: BLE001 — partial success is OK
             errors.append(f"{dt}: {exc}")
             state["warning_codes"].add(f"fetch_failed.{dt}")
@@ -804,7 +855,8 @@ def main(state=None):
         print(f"WARN fetch failed — {e}", file=sys.stderr)
 
     notes = []
-    days, warns = transform(by_type, notes)
+    days, warns = transform(by_type, notes, hr_pre=hr_agg)
+    warns.extend(hr_warns)
     for n in notes:
         print(f"source choice — {n}")
     state["partial"] = bool(errors or warns)

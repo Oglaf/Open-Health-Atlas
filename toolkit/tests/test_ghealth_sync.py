@@ -627,6 +627,34 @@ def test_heart_rate_implausible_and_bad_shapes_warn_never_zero():
 
 
 
+def test_hr_reduce_and_merge_chunks_equal_one_batch():
+    """Incremental per-chunk reduction (bounded memory) must equal the
+    whole-batch result: count/sum additive, min/max extremal."""
+    m = _load()
+    civil = {"date": {"year": 2026, "month": 11, "day": 27},
+             "time": {"hours": 20, "minutes": 30}}
+    a = hr_dp("95", physical="2026-11-27T23:35:00Z", civil=civil)
+    b = hr_dp("120", physical="2026-11-27T23:36:00Z", civil=civil)
+    c = hr_dp("80", physical="2026-11-27T23:37:00Z", civil=civil)
+    one, w1 = m.transform({"heart-rate": [a, b, c]})
+    chunked, w2 = m.transform({}, hr_pre=m.merge_hr(
+        m.merge_hr({}, m.hr_reduce([a])), m.hr_reduce([b, c])))
+    assert w1 == w2 == []
+    assert chunked == one
+    met = chunked["2026-11-27"]["metrics"]
+    assert met["hr_avg"] == round((95 + 120 + 80) / 3, 1)
+    assert met["hr_min"] == 80.0 and met["hr_max"] == 120.0
+
+
+def test_hr_reduce_implausible_values_warn_never_zero():
+    m = _load()
+    warns = []
+    hr = m.hr_reduce([hr_dp("15"), hr_dp("400"), {"junk": 1}], warns)
+    assert hr == {} and len(warns) == 3
+    hr2 = m.hr_reduce([hr_dp("95")], warns)
+    assert next(iter(hr2["2026-11-29"].values()))["total"] == 1
+
+
 def test_distance_daily_km_one_source_not_workout_sum():
     m, notes = _load(), []
     one = distance_dp("2026-08-01T23:30:00", "1200000")
@@ -701,13 +729,16 @@ def test_backfill_main_chunks_each_type_daily_and_imports_once(monkeypatch):
     _patch_fetch_single_weight(m, monkeypatch)
     calls, imports = [], []
     def fake_fetch(token, dt, start, end):
-        calls.append((dt, start.date().isoformat(), end.date().isoformat()))
+        calls.append((dt, start, end))
         return [exercise_dp()] if dt == "exercise" else []
     monkeypatch.setattr(m, "fetch_type", fake_fetch)
     monkeypatch.setattr(m.subprocess, "run", lambda cmd, **kw: imports.append(cmd) or _ok('{"workouts": 1}'))
     state = m._run_state()
     m.main(state)
-    assert len(calls) == len(m.ALL_TYPES) * 2
+    # daily chunks for every type except heart-rate, which chunks 3-hourly
+    # (2 days × 8) to stay inside the pagination cap and the container RAM cap
+    expected = (len(m.ALL_TYPES) - 1) * 2 + 16
+    assert len(calls) == expected, calls
     assert all(a < b for _, a, b in calls)
     assert state["coverage_from"] == "2026-08-01" and state["coverage_to"] == "2026-08-02"
     assert state["rows_written"] == 1 and len(imports) == 1
