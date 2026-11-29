@@ -11,6 +11,7 @@ GH_METRIC_CLAMPS = {
     "resting_hr": (20, 250),          # bpm
     "hrv_ms": (1, 300),               # ms
     "steps": (0, 200_000),
+    "distance_km": (0, 1000),
     "active_energy_kcal": (0, 10_000),
     "respiratory_rate": (4, 60),      # breaths/min
     "spo2_pct": (50, 100),
@@ -29,7 +30,43 @@ GH_SLEEP_CLAMPS = {
 GH_SLEEP_TEXT = ("bedtime", "wake_time")   # "HH:MM" strings, validated
 
 
-GH_DAY_KEYS = {"date", "metrics", "sleep", "weight_kg"}
+GH_DAY_KEYS = {"date", "metrics", "sleep", "weight_kg", "workouts"}
+GH_WORKOUT_CLAMPS = {"minutes": (1, 1440), "kcal": (0, 10000), "km": (0, 1000),
+                     "avg_hr_bpm": (20, 250)}
+
+
+def workouts_for_day(day, skipped, *, parse_number):
+    """Collector-only sessions, deduplicated by physical interval by the collector.
+
+    Missing optional values (kcal, km, avg_hr_bpm) remain SQL NULL; invalid
+    identity/duration skips the session, invalid optional metrics skip fields.
+    """
+    workouts = day.get("workouts", [])
+    if not isinstance(workouts, list):
+        raise SystemExit("workouts must be a list")
+    result = []
+    for workout in workouts:
+        if not isinstance(workout, dict):
+            skipped.append("workouts")
+            continue
+        unknown = set(workout) - {"type", "source", *GH_WORKOUT_CLAMPS}
+        if unknown:
+            raise SystemExit(f"unknown workout field(s): {', '.join(sorted(unknown))}")
+        kind, source = workout.get("type"), workout.get("source")
+        if (not isinstance(kind, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,99}", kind)
+                or not isinstance(source, str)
+                or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", source)
+                or len(source) > 128):
+            skipped.append("workouts.identity")
+            continue
+        numeric = {k: v for k, v in workout.items() if k in GH_WORKOUT_CLAMPS}
+        values = clamped(numeric, GH_WORKOUT_CLAMPS, skipped, parse_number=parse_number)
+        if "minutes" not in values:
+            skipped.append("workouts.minutes")
+            continue
+        values["minutes"] = round(values["minutes"])
+        result.append({"type": kind, "source": source, **values})
+    return result
 
 
 def clamped(fields, clamps, skipped, *, parse_number):

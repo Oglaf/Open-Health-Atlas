@@ -369,7 +369,7 @@ def _patch_fetch_single_weight(m, monkeypatch):
     """Short-circuit the network: every data type fetches empty except a
     single fictional weight sample, enough to drive one non-empty day through
     transform()/build_payload() without any real API call."""
-    def fake_fetch(token, dt, start_local):
+    def fake_fetch(token, dt, start_local, end_local=None):
         if dt == "weight":
             return [{"weight": {"sampleTime": {"physicalTime": "2026-07-17T05:00:00Z"},
                                 "weightGrams": "67000"}}]
@@ -437,3 +437,242 @@ def test_systemd_mode_still_uses_sudo_chown_and_0640_unchanged(monkeypatch):
     assert len(staged) == 1 and staged[0][1] == 0o640
     assert len(chown_calls) == 2  # staging dir, then the payload file
     assert all(group == "hermes" for _, group in chown_calls)
+
+
+# ── exercise, distance and bounded historical windows ─────────────────────
+
+def exercise_dp(start="2026-08-02T01:30:00Z", end="2026-08-02T02:15:31Z",
+                kind="BIKING", summary=None):
+    return {"dataSource": {"platform": "FITBIT", "recordingMethod": "ACTIVELY_RECORDED",
+                           "device": {"formFactor": "WATCH", "displayName": "Versa 4"}},
+            "exercise": {"interval": {"startTime": start, "endTime": end,
+                                      "startUtcOffset": "-10800s"},
+                         "exerciseType": kind,
+                         "metricsSummary": summary if summary is not None else {
+                             "caloriesKcal": 300.5, "distanceMillimeters": "12345678",
+                             "averageHeartRateBeatsPerMinute": "123"}}}
+
+
+def test_exercise_units_local_date_and_avg_hr_stored():
+    m, notes = _load(), []
+    dp = exercise_dp()
+    d, session, identity = m.exercise_session(dp)
+    assert d == "2026-08-01" and session["minutes"] == 46
+    assert session["type"] == "BIKING" and session["source"] == "fitbit-versa4"
+    assert session["km"] == 12.346 and session["kcal"] == 300.5
+    assert session["avg_hr_bpm"] == 123.0
+    days, warns = m.transform({"exercise": [dp]}, notes)
+    assert warns == []
+    # Owner decision 2026-11-29: avg HR is stored on the workout row itself.
+    assert days[d]["workouts"][0]["avg_hr_bpm"] == 123.0
+    assert not any("bpm (not stored)" in n for n in notes)
+    assert m.build_payload(days)["days"][0]["workouts"][0]["minutes"] == 46
+
+
+def test_exercise_duration_is_physical_not_dst_wall_clock():
+    m = _load()
+    dp = exercise_dp(start="2026-10-25T00:30:00Z", end="2026-10-25T02:30:00Z")
+    dp["exercise"]["interval"].update(startUtcOffset="7200s", endUtcOffset="3600s")
+    assert m.exercise_session(dp)[1]["minutes"] == 120
+
+
+@pytest.mark.parametrize("kind", ["BIKING", "STRENGTH_TRAINING", "WALKING", "WORKOUT"])
+def test_exercise_sparse_sessions_do_not_invent_optional_values(kind):
+    m = _load()
+    session = m.exercise_session(exercise_dp(kind=kind, summary={}))[1]
+    assert set(session) == {"type", "source", "minutes"}
+
+
+@pytest.mark.parametrize("field,value", [
+    ("interval", {}), ("interval", []), ("exerciseType", None),
+    ("exerciseType", ""), ("exerciseType", "biking"),
+])
+def test_exercise_unrecognized_required_shapes_warn(field, value):
+    m = _load()
+    dp = exercise_dp()
+    dp["exercise"][field] = value
+    days, warns = m.transform({"exercise": [dp]})
+    assert days == {} and any(w.startswith("exercise:") for w in warns)
+
+
+@pytest.mark.parametrize("start,end", [
+    ("bad", "2026-08-02T02:00:00Z"),
+    ("2026-08-02T01:00:00", "2026-08-02T02:00:00Z"),
+    ("2026-08-02T03:00:00Z", "2026-08-02T02:00:00Z"),
+    ("2026-08-02T02:00:00Z", "2026-08-02T02:00:00Z"),
+    ("2026-08-02T02:00:00Z", "2026-08-04T02:00:00Z"),
+])
+def test_exercise_bad_duration_skipped(start, end):
+    m = _load()
+    days, warns = m.transform({"exercise": [exercise_dp(start, end)]})
+    assert days == {} and warns
+
+
+def test_exercise_invalid_optional_metrics_warn_not_zero():
+    m = _load()
+    days, warns = m.transform({"exercise": [exercise_dp(summary={
+        "caloriesKcal": "NaN", "distanceMillimeters": -1,
+        "averageHeartRateBeatsPerMinute": "infinity"})]})
+    session = days["2026-08-01"]["workouts"][0]
+    assert set(session) == {"type", "source", "minutes"} and len(warns) == 3
+
+
+def test_exercise_exact_replica_dedupe_prefers_wearable_and_is_order_independent():
+    m = _load()
+    watch, phone = exercise_dp(), exercise_dp()
+    phone["dataSource"] = {"platform": "HEALTH_CONNECT", "device": {"formFactor": "PHONE"}}
+    phone["exercise"]["metricsSummary"]["caloriesKcal"] = 999
+    later = exercise_dp("2026-08-02T02:30:00Z", "2026-08-02T03:15:31Z")
+    a, _ = m.transform({"exercise": [phone, watch, watch, later]})
+    b, _ = m.transform({"exercise": [later, watch, phone, watch]})
+    assert a == b
+    sessions = [w for day in a.values() for w in day["workouts"]]
+    assert len(sessions) == 2 and all(w["kcal"] == 300.5 for w in sessions)
+    assert all(w["source"] == "fitbit-versa4" for w in sessions)
+
+
+def distance_dp(start, millimeters, platform="FITBIT", form="WATCH"):
+    return {"dataSource": {"platform": platform, "device": {"formFactor": form}},
+            "distance": {"millimeters": millimeters,
+                         "interval": {"startTime": "2026-08-02T02:30:00Z",
+                                      "civilStartTime": start}}}
+
+
+def test_distance_daily_km_one_source_not_workout_sum():
+    m, notes = _load(), []
+    one = distance_dp("2026-08-01T23:30:00", "1200000")
+    days, warns = m.transform({"distance": [one, one,
+        distance_dp("2026-08-01T23:31:00", "800000"),
+        distance_dp("2026-08-01T23:30:00", "9000000", "HEALTH_CONNECT", "PHONE")],
+        "exercise": [exercise_dp()]}, notes)
+    assert warns == []
+    assert days["2026-08-01"]["metrics"]["distance_km"] == 2
+    assert days["2026-08-01"]["workouts"][0]["km"] == 12.346
+    assert any(n.startswith("distance ") for n in notes)
+
+
+@pytest.mark.parametrize("dp", [{"distance": {}}, {"distance": {"millimeters": "nan"}},
+                               distance_dp("bad", -100)])
+def test_distance_unrecognized_shapes_warn(dp):
+    days, warns = _load().transform({"distance": [dp]})
+    assert days == {} and any(w.startswith("distance:") for w in warns)
+
+
+def test_fetch_exercise_civil_distance_utc_filters_and_pagination(monkeypatch):
+    m = _load()
+    start = m.datetime(2026, 8, 1, tzinfo=m.ZoneInfo("America/Sao_Paulo"))
+    end = start + m.timedelta(days=1)
+    urls = []
+    def fake_get(token, url):
+        urls.append(url)
+        return {"dataPoints": [{}], **({"nextPageToken": "next"} if len(urls) % 2 else {})}
+    monkeypatch.setattr(m, "get_json", fake_get)
+    assert len(m.fetch_type("fake", "exercise", start, end)) == 2
+    assert len(m.fetch_type("fake", "distance", start, end)) == 2
+    filters = [m.urllib.parse.parse_qs(m.urllib.parse.urlparse(url).query) for url in urls]
+    assert filters[0]["filter"] == ['exercise.interval.civil_start_time >= "2026-08-01T00:00:00" AND exercise.interval.civil_start_time < "2026-08-02T00:00:00"']
+    assert filters[2]["filter"] == ['distance.interval.start_time >= "2026-08-01T03:00:00Z" AND distance.interval.start_time < "2026-08-02T03:00:00Z"']
+    assert filters[1]["pageToken"] == ["next"]
+
+
+def test_pagination_cap_fails_loud_instead_of_returning_partial_totals(monkeypatch):
+    m = _load()
+    monkeypatch.setattr(m, "MAX_PAGES", 2)
+    monkeypatch.setattr(m, "get_json", lambda *args: {"dataPoints": [{}], "nextPageToken": "more"})
+    with pytest.raises(RuntimeError, match="truncated totals"):
+        m.fetch_type("fake", "distance", m.datetime(2026, 8, 1, tzinfo=m.timezone.utc))
+
+
+def test_backfill_window_explicit_exclusive_and_at_most_400_days():
+    m = _load()
+    now = m.datetime(2026, 11, 29, 12, tzinfo=m.ZoneInfo("America/Sao_Paulo"))
+    start, end, backfill = m.collection_window(now, "2026-08-01", "2026-11-29")
+    assert backfill and start.isoformat() == "2026-08-01T00:00:00-03:00"
+    assert end.isoformat() == "2026-11-29T00:00:00-03:00"
+    assert m.collection_window(now, "2025-10-25", "2026-11-29")[2]
+
+
+@pytest.mark.parametrize("start,end", [
+    ("2026-08-01", None), (None, "2026-08-02"), ("", "2026-08-02"),
+    ("2026-8-1", "2026-08-02"), ("2026-02-30", "2026-08-02"),
+    ("2026-08-02", "2026-08-01"), ("2026-08-01", "2026-08-01"),
+    ("2025-10-24", "2026-11-29"), ("2026-08-01", "2026-11-30"),
+])
+def test_invalid_backfill_window_rejected(start, end):
+    m = _load()
+    with pytest.raises(ValueError):
+        m.collection_window(m.datetime(2026, 11, 29, 12, tzinfo=m.timezone.utc), start, end)
+
+
+def test_backfill_main_chunks_each_type_daily_and_imports_once(monkeypatch):
+    monkeypatch.setenv("HERMES_GHEALTH_MODE", "container")
+    monkeypatch.setenv("HERMES_GHEALTH_BACKFILL_FROM", "2026-08-01")
+    monkeypatch.setenv("HERMES_GHEALTH_BACKFILL_TO", "2026-08-03")
+    m = _load()
+    _patch_fetch_single_weight(m, monkeypatch)
+    calls, imports = [], []
+    def fake_fetch(token, dt, start, end):
+        calls.append((dt, start.date().isoformat(), end.date().isoformat()))
+        return [exercise_dp()] if dt == "exercise" else []
+    monkeypatch.setattr(m, "fetch_type", fake_fetch)
+    monkeypatch.setattr(m.subprocess, "run", lambda cmd, **kw: imports.append(cmd) or _ok('{"workouts": 1}'))
+    state = m._run_state()
+    m.main(state)
+    assert len(calls) == len(m.ALL_TYPES) * 2
+    assert all(a < b for _, a, b in calls)
+    assert state["coverage_from"] == "2026-08-01" and state["coverage_to"] == "2026-08-02"
+    assert state["rows_written"] == 1 and len(imports) == 1
+
+
+@pytest.mark.parametrize("field,value", [("dataSource", [1]), ("dataSource", {"device": [1]}),
+                                       ("exercise", [1]), ("exercise", "wrong")])
+def test_exercise_nested_shape_drift_warns(field, value):
+    m = _load()
+    dp = exercise_dp()
+    dp[field] = value
+    days, warns = m.transform({"exercise": [dp]})
+    assert days == {} and warns
+
+
+@pytest.mark.parametrize("dp", [{"distance": [1]}, {"distance": {"interval": [1]}},
+                               {"distance": {}, "dataSource": [1]}])
+def test_distance_nested_shape_drift_warns(dp):
+    days, warns = _load().transform({"distance": [dp]})
+    assert days == {} and warns
+
+
+def test_backfill_failed_daily_chunk_discards_entire_type(monkeypatch):
+    monkeypatch.setenv("HERMES_GHEALTH_MODE", "container")
+    monkeypatch.setenv("HERMES_GHEALTH_BACKFILL_FROM", "2026-08-01")
+    monkeypatch.setenv("HERMES_GHEALTH_BACKFILL_TO", "2026-08-03")
+    m = _load()
+    _patch_fetch_single_weight(m, monkeypatch)
+    captured = []
+    def fake_fetch(token, dt, start, end):
+        if dt == "distance":
+            if start.day == 2:
+                raise RuntimeError("synthetic page failure")
+            return [distance_dp("2026-08-01T23:30:00", "1000000")]
+        return [exercise_dp()] if dt == "exercise" else []
+    def fake_run(cmd, **kw):
+        captured.append(m.json.loads(pathlib.Path(cmd[-1]).read_text()))
+        return _ok()
+    monkeypatch.setattr(m, "fetch_type", fake_fetch)
+    monkeypatch.setattr(m.subprocess, "run", fake_run)
+    state = m._run_state()
+    m.main(state)
+    assert state["partial"] and "fetch_failed.distance" in state["warning_codes"]
+    assert "metrics" not in captured[0]["days"][0]
+    assert captured[0]["days"][0]["workouts"]
+
+
+def test_invalid_backfill_fails_before_credentials_or_network(monkeypatch):
+    monkeypatch.setenv("HERMES_GHEALTH_MODE", "container")
+    monkeypatch.setenv("HERMES_GHEALTH_BACKFILL_FROM", "2026-08-01")
+    monkeypatch.delenv("HERMES_GHEALTH_BACKFILL_TO", raising=False)
+    m = _load()
+    def forbidden():
+        pytest.fail("must validate bounds before opening credentials")
+    monkeypatch.setattr(m, "load_config", forbidden)
+    with pytest.raises(ValueError, match="requires both"):
+        m.main()

@@ -403,3 +403,18 @@ Also authorized same date: a new "Daily log" page (`/log`, panel nav + mobile "M
 Decision: the Nutrition page no longer logs consumption (no portion eat/prep steppers, batch form, intake tiles or trends, "logged today" feed). It is a goals page and a meals page. Goals are editable in place through the existing Profile & targets writers (`nutrition-target-set` for kcal/protein overrides, `phase-set`, and the self-service `user-profile-merge` micronutrient targets for non-owner accounts). Meals are created, edited and deleted from the panel: two new validated per-record writers, `meal-save` (one JSON document on stdin: name, meal type, grams per portion, portions in the batch, per-portion nutrients, optional ingredient lines) and `meal-delete` (one exact recipe id), are allowlisted for the panel bridge only (deploy/bridge_commands.py COMMAND_FLAGS, no flags) — not for the local MCP's health_write. Per-portion values are stored as the batch total in `recipe_nutrients`, the shape the importer already writes, so freezer, eat and detail math is unchanged; an update rewrites only the nutrients supplied and rescales the rest when the batch weight changes; a delete removes the meal, its nutrients, freezer portions, restock state and ingredient sidecar and leaves past `nutrition_log` rows. `/eat`, `/prep`, `/log-food` and every read route stay for agents and the dashboard. The Cronometer recipe import (`import-recipes`) and the agent-only `recipe-tag` and `recipe-ingredients-set` stay off the panel allowlist, unchanged. Every write is per-user and audited by the broker — no schema change, no migration.
 
 Same date, follow-up: the Profile & targets page drops what Nutrition > Goals now covers — the Diet phase card, the Daily targets (kcal/protein override) card and the micronutrient list in Nutrition detail. It keeps the profile details (sex, date of birth, height, activity), the phase offsets and protein per kg (only editable there, and the targets engine needs them) and the planned times. The micronutrient editor on Goals is one field per required nutrient (the engine needs all ten), not an add/remove list. The `/api/profile/*` routes are unchanged.
+
+
+## 2026-11-29 — Fork deployment: workout avg HR from the Google Health collector (owner: Christian Silva)
+
+The scheduled Google Health collector additionally ingests `exercise` sessions
+(per-workout duration, kcal, km and average HR from the Versa 4) and the
+passive `distance` type (daily `distance_km`), plus a bounded one-off backfill
+mode. Owner-approved reconciliation design: Google sessions land as their own
+source-labeled `workouts` rows — NEVER merged into or onto Hevy `hevy_sets`
+data; a read-side time-overlap join between Hevy workout windows and these
+sessions is a separate later feature. `workouts.avg_hr_bpm` (nullable REAL,
+schema Migration 009, version 9) stores the wearable's per-session average HR;
+absent readings stay NULL, never fabricated. Calorie numbers are never
+reconciled between sources. Daily hr_avg/min/max from the intraday
+`heart-rate` type is deferred until after this lands.

@@ -2,7 +2,8 @@
 """Google Health API v4 to validated health.py wearable sync.
 
 This collector pulls the last few days
-of sleep (with stages), daily physiology summaries, steps/energy and weight
+of sleep (with stages), daily physiology summaries, steps/energy/distance,
+exercise sessions and weight
 from `https://health.googleapis.com/v4` and pipes a validated payload into
 health.py's collector-only `import-google-health` subcommand. Determinism law:
 this script NEVER opens the DB — every write goes through the subcommand.
@@ -15,8 +16,8 @@ staging dir, and the import runs AS hermes. The client secret and tokens never
 reach the hermes user, the panel, or the coach. The short-lived access token
 is kept in memory only, never written to disk.
 
-Read mode: `:reconcile` — the de-duplicated merged stream shown by the provider;
-raw `list` would return per-source duplicates).
+Read mode: plain /dataPoints (verified API v4). Source selection and exact
+exercise interval/type deduplication happen below, not via :reconcile.
 
 Failures are per-data-type: one broken type (API drift, missing scope) skips
 that type with a stderr warning and the rest still lands; only total failure
@@ -36,7 +37,9 @@ the systemd path otherwise — the script never opens the DB itself, every
 write goes through health.py.
 """
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -106,7 +109,10 @@ INTERVAL_TYPES = {   # summed per local date within ONE source (see below)
     "active-energy-burned": ("activeEnergyBurned",
                              ["caloriesKcal", "kcal"], "active_energy_kcal"),
 }
-ALL_TYPES = ["sleep", *DAILY_TYPES, *INTERVAL_TYPES, "weight"]
+# Passive distance is a daily metric, NOT the sum of workout distances.
+INTERVAL_TYPES["distance"] = ("distance", ["millimeters"], "distance_km")
+SESSION_TYPES = {"exercise"}
+ALL_TYPES = ["sleep", *DAILY_TYPES, *INTERVAL_TYPES, *sorted(SESSION_TYPES), "weight"]
 # Worn-on-body form factors (DataSource.Device.formFactor). On any day where
 # one of these reported steps/active energy, only wearable data is used;
 # otherwise the other devices are used. Either way exactly one source is
@@ -202,7 +208,8 @@ def _result_json(result):
 def _num(x):
     """int64s arrive as JSON strings per Google proto convention."""
     try:
-        return float(x) if x not in (None, "") else None
+        value = float(x) if x not in (None, "") else None
+        return value if value is not None and math.isfinite(value) else None
     except (TypeError, ValueError):
         return None
 
@@ -305,6 +312,96 @@ def _sleep_day(dp):
     return end.date().isoformat(), out
 
 
+def exercise_session(dp, warns=None):
+    """One exercise point → (local start date, workout, UTC identity) or None.
+
+    Duration uses physical instants, never offset-shifted wall-clock times
+    (which differ across DST). The start offset only chooses the local date.
+    Optional absent/invalid metrics remain absent, never fabricated as zero.
+    """
+    warns = warns if warns is not None else []
+    if not isinstance(dp, dict) or not isinstance(dp.get("exercise"), dict):
+        return None
+    body = dp["exercise"]
+    iv = body.get("interval")
+    if not isinstance(iv, dict):
+        return None
+    start = _ts_local(iv.get("startTime"))
+    end = _ts_local(iv.get("endTime"))
+    kind = body.get("exerciseType")
+    if (start is None or end is None or start.tzinfo is None or end.tzinfo is None
+            or not isinstance(kind, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,99}", kind)):
+        return None
+    minutes = (end.astimezone(timezone.utc) - start.astimezone(timezone.utc)).total_seconds() / 60
+    if not 0 < minutes <= 1440 or round(minutes) < 1:
+        return None
+    # Physical startTime may be UTC while the session's local day is not.
+    offset = iv.get("startUtcOffset")
+    if offset is not None:
+        if not re.fullmatch(r"[+-]?\d{1,6}s", str(offset)) or abs(int(str(offset)[:-1])) > 86400:
+            return None
+    local = (_ts_local(iv.get("startTime"), offset) if offset is not None
+             else start.astimezone(CANON_TZ))
+    ds = dp.get("dataSource") or {}
+    if not isinstance(ds, dict):
+        return None
+    dev = ds.get("device") or {}
+    if not isinstance(dev, dict):
+        return None
+    platform = re.sub(r"[^a-z0-9]+", "-", str(ds.get("platform") or "").lower()).strip("-")
+    device = re.sub(r"[^a-z0-9]+", "", str(dev.get("displayName") or dev.get("formFactor") or "").lower())
+    if not platform:
+        return None  # do not invent source attribution
+    workout = {"type": kind, "minutes": round(minutes),
+               "source": "-".join(p for p in (platform, device) if p)}
+    summary = body.get("metricsSummary") or {}
+    if not isinstance(summary, dict):
+        warns.append("exercise: unrecognized metricsSummary shape")
+        summary = {}
+    known_summary = {"caloriesKcal", "distanceMillimeters", "averageHeartRateBeatsPerMinute",
+                     "averageSpeedMillimetersPerSecond", "elevationGainMillimeters"}
+    if set(summary) - known_summary:
+        warns.append("exercise: unrecognized metricsSummary fields — not mapped")
+    for field, col, divisor, hi in (
+            ("caloriesKcal", "kcal", 1, 10000),
+            ("distanceMillimeters", "km", 1000000, 1000),
+            ("averageHeartRateBeatsPerMinute", "avg_hr_bpm", 1, 250)):
+        if field not in summary:
+            continue
+        value = _num(summary[field])
+        if value is None or not 0 <= value / divisor <= hi or (col == "avg_hr_bpm" and value < 20):
+            warns.append(f"exercise: invalid {field} — skipped")
+            continue
+        workout[col] = round(value / divisor, 3)
+    identity = (start.astimezone(timezone.utc).isoformat(),
+                end.astimezone(timezone.utc).isoformat(), kind)
+    return local.date().isoformat(), workout, identity
+
+
+def collection_window(now, backfill_from=None, backfill_to=None):
+    """Local midnight bounds; backfill FROM inclusive, TO exclusive, ≤400 days.
+
+    Require both bounds and fail closed before OAuth/network access. Normal
+    collection includes today but reports coverage only through yesterday.
+    """
+    if backfill_from is not None or backfill_to is not None:
+        if not backfill_from or not backfill_to:
+            raise ValueError("backfill requires both HERMES_GHEALTH_BACKFILL_FROM and _TO")
+        bounds = []
+        for raw in (backfill_from, backfill_to):
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+                raise ValueError("backfill dates must be YYYY-MM-DD")
+            bounds.append(datetime.fromisoformat(raw).replace(tzinfo=now.tzinfo))
+        start, end = bounds
+        if not 1 <= (end.date() - start.date()).days <= 400:
+            raise ValueError("backfill window must be 1–400 days (TO is exclusive)")
+        if end > now.replace(hour=0, minute=0, second=0, microsecond=0):
+            raise ValueError("backfill TO must be no later than today's local midnight")
+        return start, end, True
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return midnight - timedelta(days=LOOKBACK_DAYS), midnight + timedelta(days=1), False
+
+
 def transform(by_type, notes=None):
     """{data-type: [dataPoint, ...]} → ({date: day-dict}, [warnings]).
     Day-dicts are exactly the import-google-health sections; every
@@ -314,6 +411,7 @@ def transform(by_type, notes=None):
     naming (not quantifying) the source used and the ones left out."""
     days, warns = {}, []
     interval = {}   # (type, date) → {source key: {wearable, label, total}}
+    sessions, distance_seen = {}, set()
 
     def day(d):
         return days.setdefault(d, {})
@@ -323,7 +421,25 @@ def transform(by_type, notes=None):
 
     for dt, points in by_type.items():
         for dp in points or []:
-            if dt == "sleep":
+            if not isinstance(dp, dict):
+                warns.append(f"{dt}: unrecognized dataPoint shape")
+                continue
+            if dt in SESSION_TYPES:
+                got = exercise_session(dp, warns)
+                if got is None:
+                    warns.append(f"{dt}: unrecognized dataPoint shape — skipped")
+                    continue
+                d, workout, identity = got
+                wearable, key, label = _source(dp)
+                # Exact physical interval + type dedupes replicas, including
+                # cross-platform copies. Prefer a wearable then the most
+                # complete record; never sum replica calories/distances.
+                rank = (not wearable, -len(workout), key,
+                        json.dumps(workout, sort_keys=True))
+                prev = sessions.get(identity)
+                if prev is None or rank < prev[0]:
+                    sessions[identity] = (rank, d, workout)
+            elif dt == "sleep":
                 got = _sleep_day(dp)
                 if got is None:
                     warns.append(f"sleep: unrecognized dataPoint shape "
@@ -350,15 +466,35 @@ def transform(by_type, notes=None):
             elif dt in INTERVAL_TYPES:
                 container, cands, col = INTERVAL_TYPES[dt]
                 body = dp.get(container) or {}
+                if not isinstance(body, dict):
+                    warns.append(f"{dt}: unrecognized dataPoint shape — skipped")
+                    continue
                 iv = dp.get("interval") or body.get("interval") or {}
-                t = _ts_local(iv.get("startTime"), iv.get("startUtcOffset"))
+                ds = dp.get("dataSource") or {}
+                if (not isinstance(iv, dict) or not isinstance(ds, dict)
+                        or not isinstance(ds.get("device") or {}, dict)):
+                    warns.append(f"{dt}: unrecognized dataPoint shape — skipped")
+                    continue
+                t = _ts_local(iv.get("civilStartTime")) if dt == "distance" else None
+                if t is None:
+                    t = _ts_local(iv.get("startTime"), iv.get("startUtcOffset"))
+                    if dt == "distance" and t is not None and not iv.get("startUtcOffset"):
+                        t = t.astimezone(CANON_TZ)
                 v = _num(_first(body, cands))
+                if dt == "distance" and v is not None and v < 0:
+                    v = None
                 if t is None or v is None:
                     warns.append(f"{dt}: unrecognized dataPoint shape "
                                  f"({sorted(dp.keys())})")
                     continue
                 d = t.date().isoformat()
                 wearable, key, label = _source(dp)
+                if dt == "distance":
+                    sample = (key, t.isoformat(), iv.get("endTime"), iv.get("civilEndTime"))
+                    if sample in distance_seen:
+                        continue
+                    distance_seen.add(sample)
+                    v /= 1000000.0  # millimeters → kilometers, before source pick
                 src = interval.setdefault((dt, d), {}).setdefault(
                     key, {"wearable": wearable, "label": label, "total": 0.0})
                 src["total"] += v
@@ -385,6 +521,10 @@ def transform(by_type, notes=None):
                     day(d)["weight_kg"] = round(g / 1000.0, 2)
             else:
                 warns.append(f"unknown data type {dt!r} — not mapped")
+    # avg_hr_bpm rides inside the workout dict (owner decision 2026-11-29):
+    # the importer stores it in workouts.avg_hr_bpm, NULL when absent.
+    for identity, (_, d, workout) in sorted(sessions.items()):
+        day(d).setdefault("workouts", []).append(workout)
     for (dt, d), by_source in sorted(interval.items()):
         chosen, rest = _pick_source(by_source)
         metrics(d)[INTERVAL_TYPES[dt][2]] = round(chosen["total"], 2)
@@ -476,7 +616,7 @@ def get_json(token, url):
             time.sleep(5 * attempt)
 
 
-def fetch_type(token, dt, start_local):
+def fetch_type(token, dt, start_local, end_local=None):
     """All dataPoints for one type since the window start.
 
     Filter grammar VERIFIED LIVE against the server ghealth CLI's --dry-run
@@ -499,17 +639,19 @@ def fetch_type(token, dt, start_local):
     the per-type loud-WARN path surfaces it and a
     `ghealth data steps list --dry-run` shows the correction."""
     snake = dt.replace("-", "_")
-    end_local = (start_local.tzinfo and datetime.now(start_local.tzinfo)
-                 or datetime.now()) + timedelta(days=1)
-    end_local = end_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    if end_local is None:
+        end_local = (start_local.tzinfo and datetime.now(start_local.tzinfo)
+                     or datetime.now()) + timedelta(days=1)
+        end_local = end_local.replace(hour=0, minute=0, second=0, microsecond=0)
     if dt in DAILY_TYPES:
         flt = (f'{snake}.date >= "{start_local.date().isoformat()}"'
                f' AND {snake}.date < "{end_local.date().isoformat()}"')
-    elif dt == "weight":
+    elif dt in ("weight", "distance"):
         su = start_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         eu = end_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        flt = (f'{snake}.sample_time.physical_time >= "{su}"'
-               f' AND {snake}.sample_time.physical_time < "{eu}"')
+        member = "sample_time.physical_time" if dt == "weight" else "interval.start_time"
+        flt = (f'{snake}.{member} >= "{su}"'
+               f' AND {snake}.{member} < "{eu}"')
     else:
         # sleep anchors on when the night ENDED (civil_end_time); steps and
         # active-energy anchor on interval START (civil_start_time) — both
@@ -533,6 +675,8 @@ def fetch_type(token, dt, start_local):
         pages += 1
         if not token_q:
             break
+    if token_q:
+        raise RuntimeError(f"{dt}: pagination cap reached — refusing truncated totals")
     return points
 
 
@@ -543,20 +687,30 @@ def main(state=None):
         if os.geteuid() != 0:
             sys.exit("run as root (cron) — the credentials file is root-only")
     state["stage"] = "configuration"
+    start_local, end_local, backfill = collection_window(
+        datetime.now(CANON_TZ), os.environ.get("HERMES_GHEALTH_BACKFILL_FROM"),
+        os.environ.get("HERMES_GHEALTH_BACKFILL_TO"))
     cfg = load_config()
     state["stage"] = "authentication"
     token = access_token(cfg)
-    start_local = (datetime.now(CANON_TZ)
-                   .replace(hour=0, minute=0, second=0, microsecond=0)
-                   - timedelta(days=LOOKBACK_DAYS))
     state["coverage_from"] = start_local.date().isoformat()
-    state["coverage_to"] = (start_local.date()
-                            + timedelta(days=LOOKBACK_DAYS - 1)).isoformat()
+    state["coverage_to"] = (end_local.date() - timedelta(days=1 if backfill else 2)).isoformat()
     by_type, errors = {}, []
     for dt in ALL_TYPES:
         state["stage"] = f"fetch_{dt}"
         try:
-            by_type[dt] = fetch_type(token, dt, start_local)
+            if backfill or dt == "distance":
+                # Minute-resolution distance and historic windows must not hit
+                # MAX_PAGES and silently overwrite complete days with partial sums.
+                # Fail the entire type if any daily chunk fails.
+                points, cursor = [], start_local
+                while cursor < end_local:
+                    stop = min(cursor + timedelta(days=1), end_local)
+                    points.extend(fetch_type(token, dt, cursor, stop))
+                    cursor = stop
+                by_type[dt] = points
+            else:
+                by_type[dt] = fetch_type(token, dt, start_local)
             state["rows_seen"] += len(by_type[dt])
         except Exception as exc:  # noqa: BLE001 — partial success is OK
             errors.append(f"{dt}: {exc}")
@@ -603,7 +757,7 @@ def main(state=None):
         result = _result_json(r)
         state["import_completed"] = True
         state["rows_written"] += sum(int(result.get(key) or 0) for key in (
-            "daily_metrics_upserts", "sleep_upserted", "sleep_gap_filled", "weights",
+            "daily_metrics_upserts", "sleep_upserted", "sleep_gap_filled", "weights", "workouts",
         ))
         if result.get("skipped_values_out_of_range"):
             state["warning_codes"].add("out_of_range_values")

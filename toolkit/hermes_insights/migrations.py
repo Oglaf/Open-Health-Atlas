@@ -19,7 +19,7 @@ import subprocess
 from .settings import CANON_TZ
 
 
-AUTONOMOUS_SCHEMA_VERSION = 8
+AUTONOMOUS_SCHEMA_VERSION = 9
 SCHEMA_CONTRACT = "hermes-autonomous-schema-v1"
 class SchemaError(RuntimeError):
     """A controlled schema validation or migration failure."""
@@ -939,6 +939,14 @@ BODY_COMPOSITION_TABLE_DDL = {
 MIGRATION_008_SQL = "\n\n".join(BODY_COMPOSITION_TABLE_DDL.values()) + "\n"
 
 
+# Per-workout average heart rate from the Google Health exercise collector
+# (fork owner decision 2026-11-29 — docs/PRODUCT_AUTHORITY.md). Nullable REAL
+# on the legacy workouts table; sessions without a wearable HR reading stay
+# NULL, never fabricated. Google sessions remain their own source-labeled
+# rows — never merged onto Hevy workouts.
+MIGRATION_009_SQL = "ALTER TABLE workouts ADD COLUMN avg_hr_bpm REAL;\n"
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -960,6 +968,7 @@ MIGRATIONS = (
     Migration(6, "006_provider_neutral_synthesis", MIGRATION_006_SQL),
     Migration(7, "007_lab_catalog_confidence_history", MIGRATION_007_SQL),
     Migration(8, "008_body_composition_scans", MIGRATION_008_SQL),
+    Migration(9, "009_workout_avg_hr", MIGRATION_009_SQL),
 )
 MIGRATION_BY_VERSION = {m.version: m for m in MIGRATIONS}
 
@@ -1187,6 +1196,7 @@ def _expected_guard_column(table: str, column: str, migration: int) -> dict:
             ("recipes", "meal_type"): "CREATE TABLE recipes(meal_type TEXT);",
             ("subjective_daily", "soreness_note"): "CREATE TABLE subjective_daily(soreness_note TEXT);",
             ("daily_metrics", "hrv_ms"): "CREATE TABLE daily_metrics(hrv_ms REAL);",
+            ("workouts", "avg_hr_bpm"): "CREATE TABLE workouts(avg_hr_bpm REAL);",
         }
         ddl = declarations[(table, column)]
     return _expected_columns(ddl, table)[column]
@@ -1810,6 +1820,18 @@ def _apply_008(c: sqlite3.Connection) -> None:
         _validate_table(c, table, ddl)
 
 
+def _preflight_009(c: sqlite3.Connection) -> None:
+    if not _table_exists(c, "workouts"):
+        raise SchemaError("incompatible_schema", "required table is absent: workouts")
+    _validate_guard(c, "workouts", "avg_hr_bpm", 9)
+
+
+def _apply_009(c: sqlite3.Connection) -> None:
+    if "avg_hr_bpm" not in _column_map(c, "workouts"):
+        c.execute(MIGRATION_009_SQL)
+    _validate_guard(c, "workouts", "avg_hr_bpm", 9)
+
+
 def _preflight_003(c: sqlite3.Connection) -> None:
     _require_training_snapshot_sources(c)
     for table, ddl in PHASE3_TABLE_DDL.items():
@@ -2128,6 +2150,9 @@ def migrate(db_path: str, target: int, expected_from: int, code_version: str | N
             elif migration.version == 8:
                 _preflight_008(c)
                 _apply_008(c)
+            elif migration.version == 9:
+                _preflight_009(c)
+                _apply_009(c)
             c.execute(
                 "INSERT INTO schema_migrations(version,name,checksum_sha256,applied_at,code_version) VALUES(?,?,?,?,?)",
                 (migration.version, migration.name, migration.checksum,

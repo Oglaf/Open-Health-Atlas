@@ -9,13 +9,20 @@ from ..importers import google_health as payload
 
 
 def import_json(context: CommandContext, path, *, parse_number, stdin):
-    """Atomically upsert collector observations while preserving other sources."""
+    """Import collector-only {days: [{date, metrics?, sleep?, weight_kg?, workouts?}]}.
+
+    workouts is a list of {type, minutes, source, kcal?, km?, avg_hr_bpm?};
+    missing values stay NULL. Daily distance_km is independent of workout
+    distance. Metrics, sleep and weight retain their source-scoped upserts;
+    workouts are exact multiset inserts because this legacy table cannot
+    identify edited sessions.
+    """
     data = payload.load_json(path, stdin=stdin)
 
     c = runtime.connect(context.database)
     try:
         with c:
-            n_days = dm_upserts = sleep_upserted = sleep_gap_filled = weights = 0
+            n_days = dm_upserts = sleep_upserted = sleep_gap_filled = weights = workouts = 0
             skipped = []
             for day in data["days"]:
                 d = payload.day_date(day)
@@ -56,6 +63,32 @@ def import_json(context: CommandContext, path, *, parse_number, stdin):
                                   (*sleep.values(), d))
                         sleep_gap_filled += 1
 
+                # Owner decision 2026-11-29 (docs/PRODUCT_AUTHORITY.md): Google
+                # sessions are their own source-labeled rows with a nullable
+                # avg_hr_bpm — never merged into or onto Hevy workouts; the
+                # read side joins them to Hevy windows by time overlap.
+                # No provider session ID/timestamp exists in workouts. Match the
+                # exact observation multiset, not a guessed date/type ordinal.
+                # Preserve identical-but-distinct sessions and never overwrite or
+                # delete another observation. Provider corrections may append a
+                # new row; reliable correction matching requires a future schema.
+                migrations.require_table(c, "workouts", ("avg_hr_bpm",))
+                existing, used = {}, {}
+                for workout in payload.workouts_for_day(day, skipped, parse_number=parse_number):
+                    key = (workout["type"], workout["source"], workout["minutes"],
+                           workout.get("kcal"), workout.get("km"),
+                           workout.get("avg_hr_bpm"))
+                    if key not in existing:
+                        existing[key] = c.execute(
+                            "SELECT COUNT(*) FROM workouts WHERE date=? AND type=? AND source=? "
+                            "AND minutes IS ? AND kcal IS ? AND km IS ? AND avg_hr_bpm IS ?",
+                            (d, *key)).fetchone()[0]
+                    used[key] = used.get(key, 0) + 1
+                    if used[key] > existing[key]:
+                        c.execute("INSERT INTO workouts(date,type,source,minutes,kcal,km,avg_hr_bpm) "
+                                  "VALUES(?,?,?,?,?,?,?)", (d, *key))
+                        workouts += 1
+
                 if day.get("weight_kg") is not None:
                     w = parse_number(day["weight_kg"])
                     lo, hi = BODY_CLAMPS["weight_kg"]
@@ -76,7 +109,8 @@ def import_json(context: CommandContext, path, *, parse_number, stdin):
             c.commit()
             return ({"ok": True, "days": n_days, "daily_metrics_upserts": dm_upserts,
                  "sleep_upserted": sleep_upserted, "sleep_gap_filled": sleep_gap_filled,
-                 "weights": weights, "skipped_values_out_of_range": len(skipped),
+                 "weights": weights, "workouts": workouts,
+                 "skipped_values_out_of_range": len(skipped),
                  "skipped_fields": sorted(set(skipped))})
     finally:
         c.close()

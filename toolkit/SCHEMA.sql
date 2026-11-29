@@ -323,7 +323,7 @@ CREATE TABLE weather (
   humidity_mean_pct REAL, pressure_mean_hpa REAL, cloud_cover_mean_pct REAL,
   source TEXT DEFAULT 'open-meteo', ingested_at TEXT DEFAULT (datetime('now')) );
 
-CREATE TABLE workouts (date TEXT, type TEXT, minutes REAL, kcal REAL, km REAL, source TEXT DEFAULT 'apple');
+CREATE TABLE workouts (date TEXT, type TEXT, minutes REAL, kcal REAL, km REAL, source TEXT DEFAULT 'apple', avg_hr_bpm REAL);
 
 -- §3g physio loop (append-only; soft-void, never DELETE — the deletion law).
 -- Capture is collector/agent-only (Telegram + SSH), never panel-reachable; the

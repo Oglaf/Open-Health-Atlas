@@ -334,3 +334,121 @@ def test_invalid_later_day_rolls_back_all_observation_tables(db):
     assert rows(db, "SELECT * FROM daily_metrics") == prior_metrics
     assert rows(db, "SELECT * FROM sleep_log") == prior_sleep
     assert rows(db, "SELECT * FROM body_metrics") == prior_body
+
+
+def test_workouts_distance_cli_rerun_and_other_sources_preserved(db):
+    seed(db, "INSERT INTO workouts(date,type,minutes,kcal,km,source) VALUES(?,?,?,?,?,?)",
+         [("2026-08-01", "BIKING", 90, 500, 20, "manual"),
+          ("2026-08-01", "BIKING", 80, 400, 15, "apple")])
+    workout = {"type": "BIKING", "minutes": 46, "kcal": 300.5,
+               "km": 12.346, "source": "fitbit-versa4"}
+    # Distinct sessions can have identical measurements; retain multiplicity.
+    pl = {"days": [{"date": "2026-08-01", "workouts": [workout, dict(workout)],
+                    "metrics": {"distance_km": 5.2}}]}
+    first = jout(imp(db, pl))
+    assert first["workouts"] == 2
+    before = rows(db, "SELECT rowid,* FROM workouts ORDER BY rowid")
+    assert jout(imp(db, pl))["workouts"] == 0
+    assert rows(db, "SELECT rowid,* FROM workouts ORDER BY rowid") == before
+    assert len(before) == 4
+    assert rows(db, "SELECT distance_km FROM daily_metrics WHERE source='fitbit'") == [{"distance_km": 5.2}]
+    assert [r["minutes"] for r in before[:2]] == [90, 80]
+    pl["days"][0]["workouts"][0] = {"type": "BIKING", "minutes": 50, "source": "fitbit-versa4"}
+    imp(db, pl)
+    fitbit = rows(db, "SELECT * FROM workouts WHERE source='fitbit-versa4' ORDER BY rowid")
+    assert len(fitbit) == 3 and [r["minutes"] for r in fitbit] == [46, 46, 50]
+    assert fitbit[0]["kcal"] == 300.5  # never guess which original session was edited
+    assert fitbit[-1]["kcal"] is None
+
+
+def test_workouts_optional_missing_is_null_invalid_values_skipped(db):
+    valid = {"type": "STRENGTH_TRAINING", "minutes": 30.2, "source": "fitbit-versa4"}
+    bad_optional = {**valid, "kcal": -1, "km": 2000}
+    pl = {"days": [{"date": "2026-08-01", "workouts": [bad_optional,
+        {**valid, "minutes": 0}, {**valid, "minutes": "nan"},
+        {**valid, "source": "manual with spaces"}, {**valid, "type": ""},
+        {**valid, "avg_hr_bpm": 19}, {**valid, "avg_hr_bpm": 251}],
+        "metrics": {"distance_km": -1}}]}
+    result = jout(imp(db, pl))
+    # Sessions with an invalid OPTIONAL metric still land (field skipped):
+    # bad_optional + avg 19 + avg 251 insert; identity/minutes failures skip.
+    assert result["workouts"] == 3 and result["skipped_values_out_of_range"] > 0
+    assert rows(db, "SELECT type,minutes,kcal,km,source,avg_hr_bpm FROM workouts") == [{
+        "type": "STRENGTH_TRAINING", "minutes": 30, "kcal": None, "km": None,
+        "source": "fitbit-versa4", "avg_hr_bpm": None}] * 3
+    assert rows(db, "SELECT * FROM daily_metrics") == []
+
+
+def _legacy_workouts_db(tmp_path):
+    """A pre-009 DB: workouts without avg_hr_bpm (owner decision 2026-11-29)."""
+    p = tmp_path / "legacy_workouts.db"
+    con = sqlite3.connect(p)
+    con.executescript(SCHEMA)
+    con.execute("ALTER TABLE workouts DROP COLUMN avg_hr_bpm")
+    con.commit()
+    con.close()
+    return p
+
+
+def test_import_refuses_pre009_workouts_shape_without_ddl(tmp_path):
+    """Migration 009, never the importer, owns workouts.avg_hr_bpm."""
+    p = _legacy_workouts_db(tmp_path)
+    result = imp(p, payload(workouts=[{"type": "BIKING", "minutes": 40,
+                                       "source": "fitbit-versa4"}]),
+                 expect_ok=False)
+    assert result.returncode == 1
+    assert json.loads(result.stdout)["error"]["code"] == "schema_migration_required"
+    con = sqlite3.connect(p)
+    cols = [r[1] for r in con.execute("PRAGMA table_info(workouts)")]
+    con.close()
+    assert "avg_hr_bpm" not in cols
+
+
+def test_workout_avg_hr_rerun_idempotent_and_distinct(db):
+    workout = {"type": "BIKING", "minutes": 46, "source": "fitbit-versa4",
+               "avg_hr_bpm": "120"}
+    pl = {"days": [{"date": "2026-08-01", "workouts": [workout]}]}
+    assert jout(imp(db, pl))["workouts"] == 1
+    assert jout(imp(db, pl))["workouts"] == 0  # multiset rerun inserts nothing
+    # A session with a different HR is a distinct observation, never an overwrite.
+    assert jout(imp(db, {"days": [{"date": "2026-08-01",
+        "workouts": [{**workout, "avg_hr_bpm": 125}]}]}))["workouts"] == 1
+    stored = rows(db, "SELECT type,minutes,source,avg_hr_bpm FROM workouts ORDER BY rowid")
+    assert stored == [
+        {"type": "BIKING", "minutes": 46, "source": "fitbit-versa4", "avg_hr_bpm": 120.0},
+        {"type": "BIKING", "minutes": 46, "source": "fitbit-versa4", "avg_hr_bpm": 125.0},
+    ]
+
+
+@pytest.mark.parametrize("workouts", [{}, [{"type": "BIKING", "minutes": 10,
+                                              "source": "fitbit", "average_hr": 100}]])
+def test_invalid_workouts_contract_rolls_back_observations(db, workouts):
+    pl = {"days": [{"date": "2026-08-01", "metrics": {"steps": 100},
+                    "workouts": [{"type": "BIKING", "minutes": 10, "source": "fitbit"}]},
+                   {"date": "2026-08-02", "workouts": workouts}]}
+    result = imp(db, pl, expect_ok=False)
+    assert result.returncode != 0
+    assert rows(db, "SELECT * FROM workouts") == []
+    assert rows(db, "SELECT * FROM daily_metrics") == []
+
+
+def test_collector_transform_payload_imports_through_real_cli(db):
+    import runpy
+    collector = runpy.run_path(str(REPO / "deploy" / "ghealth-sync"))
+    exercise = {"dataSource": {"platform": "FITBIT", "device": {
+        "formFactor": "WATCH", "displayName": "Versa 4"}},
+        "exercise": {"interval": {"startTime": "2026-08-01T15:00:00Z",
+            "endTime": "2026-08-01T15:45:00Z", "startUtcOffset": "-10800s"},
+            "exerciseType": "WALKING", "metricsSummary": {"caloriesKcal": 200,
+                "distanceMillimeters": "3500000", "averageHeartRateBeatsPerMinute": "110"}}}
+    distance = {"distance": {"interval": {"civilStartTime": "2026-08-01T12:00:00"},
+                              "millimeters": "5500000"}}
+    days, warns = collector["transform"]({"exercise": [exercise, exercise], "distance": [distance]})
+    assert warns == []
+    pl = collector["build_payload"](days)
+    assert jout(imp(db, pl))["workouts"] == 1
+    assert jout(imp(db, pl))["workouts"] == 0
+    assert rows(db, "SELECT * FROM workouts") == [{"date": "2026-08-01", "type": "WALKING",
+        "minutes": 45, "kcal": 200, "km": 3.5, "source": "fitbit-versa4",
+        "avg_hr_bpm": 110.0}]
+    assert rows(db, "SELECT distance_km FROM daily_metrics") == [{"distance_km": 5.5}]
