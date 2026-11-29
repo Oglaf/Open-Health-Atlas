@@ -85,7 +85,10 @@ def _clamped_lookback_days(default):
 # schedule defaults to 3 so one missed 6-hour cycle still gets caught up.
 LOOKBACK_DAYS = _clamped_lookback_days(3 if MODE == "container" else 2)
 PAGE_SIZE = 100
-MAX_PAGES = 50      # hard cap — never loop unbounded on a network value
+# Hard cap — never loop unbounded on a network value. 50 pages (5k points) is
+# fine for daily summaries but a single workout day of 1-second heart-rate
+# sampling exceeds 5k points (observed 2026-11-29); sample types need headroom.
+MAX_PAGES = 250
 
 # data type -> (payload container key, value-field candidates, metrics column).
 # Field names verified against the users.dataTypes.dataPoints reference
