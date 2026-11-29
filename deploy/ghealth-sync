@@ -277,6 +277,22 @@ STAGE_COLS = {"DEEP": "deep_min", "REM": "rem_min",
               "LIGHT": "light_min", "AWAKE": "awake_min"}
 
 
+def _civil(v):
+    """Proto civil time ({date:{year,month,day}, time:{hours,minutes}}) — or an
+    ISO civil string — → naive local datetime (the wall clock the provider
+    reported), or None."""
+    if isinstance(v, str):
+        return _ts_local(v)
+    if not isinstance(v, dict):
+        return None
+    d, t = v.get("date"), v.get("time")
+    if not isinstance(d, dict) or not {"year", "month", "day"} <= set(d):
+        return None
+    return datetime(int(d["year"]), int(d["month"]), int(d["day"]),
+                    int(t.get("hours", 0)) if isinstance(t, dict) else 0,
+                    int(t.get("minutes", 0)) if isinstance(t, dict) else 0)
+
+
 def _sleep_day(dp):
     """One sleep dataPoint → (wake-date, sleep-section dict) or None.
     Sessions land on the date the owner WOKE UP (matches the Apple-import
@@ -475,7 +491,9 @@ def transform(by_type, notes=None):
                         or not isinstance(ds.get("device") or {}, dict)):
                     warns.append(f"{dt}: unrecognized dataPoint shape — skipped")
                     continue
-                t = _ts_local(iv.get("civilStartTime")) if dt == "distance" else None
+                # Distance carries proto civil times — prefer the provider's
+                # wall clock (UTC instants shift late-evening samples a day).
+                t = _civil(iv.get("civilStartTime")) if dt == "distance" else None
                 if t is None:
                     t = _ts_local(iv.get("startTime"), iv.get("startUtcOffset"))
                     if dt == "distance" and t is not None and not iv.get("startUtcOffset"):
@@ -490,7 +508,10 @@ def transform(by_type, notes=None):
                 d = t.date().isoformat()
                 wearable, key, label = _source(dp)
                 if dt == "distance":
-                    sample = (key, t.isoformat(), iv.get("endTime"), iv.get("civilEndTime"))
+                    # civilEndTime arrives as a nested proto Date/Time dict —
+                    # hash a canonical dump, never the raw object.
+                    sample = (key, t.isoformat(), iv.get("endTime"),
+                              json.dumps(iv.get("civilEndTime"), sort_keys=True))
                     if sample in distance_seen:
                         continue
                     distance_seen.add(sample)

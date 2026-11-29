@@ -538,6 +538,23 @@ def distance_dp(start, millimeters, platform="FITBIT", form="WATCH"):
                                       "civilStartTime": start}}}
 
 
+def test_distance_real_api_shape_civil_dict_is_hashable_and_deduped():
+    """The live API returns civilStartTime/civilEndTime as nested dicts — the
+    dedupe key must stay hashable (found by the 2026-11-29 backfill)."""
+    m = _load()
+    real = {"dataSource": {"platform": "FITBIT", "device": {"displayName": "Versa 4"}},
+            "distance": {"millimeters": "19600",
+                         "interval": {"startTime": "2026-11-27T23:38:00Z",
+                                      "endTime": "2026-11-27T23:39:00Z",
+                                      "civilStartTime": {"date": {"year": 2026, "month": 11, "day": 27},
+                                                         "time": {"hours": 20, "minutes": 38}},
+                                      "civilEndTime": {"date": {"year": 2026, "month": 11, "day": 27},
+                                                       "time": {"hours": 20, "minutes": 39}}}}}
+    days, warns = m.transform({"distance": [real, dict(real)]})
+    assert warns == []
+    assert days["2026-11-27"]["metrics"]["distance_km"] == 0.02
+
+
 def test_distance_daily_km_one_source_not_workout_sum():
     m, notes = _load(), []
     one = distance_dp("2026-08-01T23:30:00", "1200000")
