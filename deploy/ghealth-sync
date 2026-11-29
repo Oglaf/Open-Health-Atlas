@@ -778,10 +778,16 @@ def main(state=None):
             if backfill or dt in ("distance", "heart-rate"):
                 # Minute-resolution samples and historic windows must not hit
                 # MAX_PAGES and silently overwrite complete days with partial sums.
-                # Fail the entire type if any daily chunk fails.
+                # Fail the entire type if any daily chunk fails. Heart-rate
+                # samples at ~1s cadence run ~86k points/DAY (observed
+                # 2026-11-29 — a day exceeds any sane pagination cap), so
+                # sample types chunk in 3-hour windows (~11k points, ~110
+                # pages) instead of whole days.
                 points, cursor = [], start_local
+                step = (timedelta(hours=3) if dt in SAMPLE_TYPES
+                        else timedelta(days=1))
                 while cursor < end_local:
-                    stop = min(cursor + timedelta(days=1), end_local)
+                    stop = min(cursor + step, end_local)
                     points.extend(fetch_type(token, dt, cursor, stop))
                     cursor = stop
                 by_type[dt] = points
